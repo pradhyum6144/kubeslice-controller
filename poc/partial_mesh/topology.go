@@ -7,7 +7,11 @@ package partialmesh
 import (
 	"context"
 	"fmt"
+	"strings"
 
+	workerv1alpha1 "github.com/kubeslice/kubeslice-controller/apis/worker/v1alpha1"
+	"k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -23,10 +27,10 @@ const (
 // TopologyConfig is the new optional field on SliceConfigSpec.
 // When nil, behavior is identical to existing full-mesh (backward compatible).
 type TopologyConfig struct {
-	Mode   TopologyMode `json:"mode"`
-	Hubs   []string     `json:"hubs"`
+	Mode TopologyMode `json:"mode"`
+	Hubs []string     `json:"hubs"`
 	// Spokes is optional. If empty, all non-hub clusters become spokes.
-	Spokes []string     `json:"spokes,omitempty"`
+	Spokes []string `json:"spokes,omitempty"`
 }
 
 // EdgePair represents a desired bidirectional gateway between two clusters.
@@ -107,10 +111,11 @@ func desiredEdgeSet(edges []EdgePair) sets.String {
 	return s
 }
 
-// GatewayReconciler is a trimmed-down version of the existing service to show
-// how createMinimumGatewaysIfNotExists changes shape.
+// GatewayReconciler mirrors the shape of WorkerSliceGatewayService to show how
+// createMinimumGatewaysIfNotExists changes when topology-awareness is added.
 type GatewayReconciler struct {
-	client client.Client
+	client    client.Client
+	namespace string
 }
 
 func (r *GatewayReconciler) ReconcileGateways(
@@ -130,26 +135,138 @@ func (r *GatewayReconciler) ReconcileGateways(
 	}
 
 	// clean up gateways for edges no longer in the desired set
-	return r.cleanupObsoleteGateways(ctx, sliceName, clusters, desiredSet)
+	return r.cleanupObsoleteGateways(ctx, sliceName, desiredSet)
 }
 
+// ensureGatewayPair creates a WorkerSliceGateway pair (server + client) if either is absent.
+// Mirrors createMinimumGateWayPairIfNotExists, minus cert generation and metrics.
 func (r *GatewayReconciler) ensureGatewayPair(ctx context.Context, slice, src, dst string) error {
-	// In the real code this calls createMinimumGatewayPairIfNotExists.
-	// Gateway CRD name pattern: {slice}-{source}-{destination}
-	_ = fmt.Sprintf("%s-%s-%s", slice, src, dst)
-	_ = fmt.Sprintf("%s-%s-%s", slice, dst, src)
+	serverName := fmt.Sprintf("%s-%s-%s", slice, src, dst)
+	clientName := fmt.Sprintf("%s-%s-%s", slice, dst, src)
+
+	serverExists, err := r.gatewayExists(ctx, serverName)
+	if err != nil {
+		return err
+	}
+	clientExists, err := r.gatewayExists(ctx, clientName)
+	if err != nil {
+		return err
+	}
+	if serverExists && clientExists {
+		return nil
+	}
+
+	ownerLabels := map[string]string{
+		"original-slice-name": slice,
+		"kubeslice-manager":   "controller",
+	}
+
+	if !serverExists {
+		gw := r.buildGateway(serverName, slice, src, dst, "Server", ownerLabels)
+		if err := r.client.Create(ctx, gw); err != nil && !errors.IsAlreadyExists(err) {
+			return fmt.Errorf("create server gateway %s: %w", serverName, err)
+		}
+	}
+	if !clientExists {
+		gw := r.buildGateway(clientName, slice, dst, src, "Client", ownerLabels)
+		if err := r.client.Create(ctx, gw); err != nil && !errors.IsAlreadyExists(err) {
+			return fmt.Errorf("create client gateway %s: %w", clientName, err)
+		}
+	}
 	return nil
 }
 
+func (r *GatewayReconciler) gatewayExists(ctx context.Context, name string) (bool, error) {
+	gw := &workerv1alpha1.WorkerSliceGateway{}
+	err := r.client.Get(ctx, client.ObjectKey{Name: name, Namespace: r.namespace}, gw)
+	if err == nil {
+		return true, nil
+	}
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func (r *GatewayReconciler) buildGateway(
+	name, slice, local, remote, hostType string,
+	labels map[string]string,
+) *workerv1alpha1.WorkerSliceGateway {
+	lbls := make(map[string]string, len(labels)+2)
+	for k, v := range labels {
+		lbls[k] = v
+	}
+	lbls["worker-cluster"] = local
+	lbls["remote-cluster"] = remote
+
+	return &workerv1alpha1.WorkerSliceGateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: r.namespace,
+			Labels:    lbls,
+		},
+		Spec: workerv1alpha1.WorkerSliceGatewaySpec{
+			SliceName:       slice,
+			GatewayHostType: hostType,
+			LocalGatewayConfig: workerv1alpha1.SliceGatewayConfig{
+				ClusterName: local,
+				GatewayName: name,
+			},
+			RemoteGatewayConfig: workerv1alpha1.SliceGatewayConfig{
+				ClusterName: remote,
+				GatewayName: fmt.Sprintf("%s-%s-%s", slice, remote, local),
+			},
+			GatewayCredentials: workerv1alpha1.GatewayCredentials{
+				SecretName: name,
+			},
+		},
+	}
+}
+
+// cleanupObsoleteGateways lists all WorkerSliceGateway CRDs for this slice and
+// deletes any whose source:destination pair is no longer in desiredSet.
+// This is the key new behaviour — the existing code only ever adds gateways, never removes them
+// when a cluster is removed or topology mode changes.
 func (r *GatewayReconciler) cleanupObsoleteGateways(
 	ctx context.Context,
 	slice string,
-	clusters []string,
 	desiredSet sets.String,
 ) error {
-	// In the real code: list all WorkerSliceGateway CRDs for this slice,
-	// parse source/destination from the name, check desiredSet membership.
-	// If not desired → delete both directions.
+	var gwList workerv1alpha1.WorkerSliceGatewayList
+	if err := r.client.List(ctx, &gwList,
+		client.InNamespace(r.namespace),
+		client.MatchingLabels{"original-slice-name": slice},
+	); err != nil {
+		return fmt.Errorf("list gateways for slice %s: %w", slice, err)
+	}
+
+	for i := range gwList.Items {
+		gw := &gwList.Items[i]
+
+		// derive source and destination from the gateway name: {slice}-{source}-{destination}
+		// Strip the slice prefix and split the remainder on the first "-".
+		rest := strings.TrimPrefix(gw.Name, slice+"-")
+		// ClusterName fields are the authoritative source when present.
+		src := gw.Spec.LocalGatewayConfig.ClusterName
+		dst := gw.Spec.RemoteGatewayConfig.ClusterName
+		if src == "" || dst == "" {
+			// fallback: parse from name (clusters never contain "-" in this POC)
+			parts := strings.SplitN(rest, "-", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			src, dst = parts[0], parts[1]
+		}
+
+		pairKey := fmt.Sprintf("%s:%s", src, dst)
+		if desiredSet.Has(pairKey) {
+			continue
+		}
+
+		if err := r.client.Delete(ctx, gw); err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("delete obsolete gateway %s: %w", gw.Name, err)
+		}
+	}
 	return nil
 }
 
